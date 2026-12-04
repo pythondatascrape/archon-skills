@@ -89,4 +89,77 @@ def test_find_locates_definitions_across_the_repo(project):
 def test_output_is_capped_by_default(project):
     lines = ["def huge():"] + [f"    y{i} = {i}" for i in range(1000)]
     (project / "src" / "huge.py").write_text("\n".join(lines) + "\n")
-    assert len(run(project, "src/huge.py", "huge").stdout.splitlines()) <= 125
+    assert len(run(project, "src/huge.py", "huge").stdout.splitlines()) <= 103
+
+
+# ---- review round 1 (PR #14): hard caps and brace languages ----------------------------------------
+
+TS2 = '''export class Widget extends Base {
+  constructor(name: string) {
+    super(name)
+    doThing(name, 1)
+  }
+
+  handle = (e: Event) => {
+    return e
+  }
+
+  private async load<T>(path: string): Promise<T> {
+    return fetch(path)
+  }
+}
+
+export function before(s: string) {
+  return s.replace(/[{]/g, "")
+}
+
+export function after() {
+  return 2
+}
+'''
+
+RS = '''fn first<'a>(x: &'a str) -> &'a str {
+    let c = 'x';
+    x
+}
+
+fn second() {}
+'''
+
+
+def test_max_cannot_lift_the_ceiling(project):
+    lines = ["def big():"] + [f"    x{i} = {i}" for i in range(2000)]
+    (project / "src" / "big2.py").write_text("\n".join(lines) + "\n")
+    r = run(project, "src/big2.py", "big", "--max", "2000")
+    assert len(r.stdout.splitlines()) <= 105 and "--from" in r.stdout
+
+
+def test_list_pages_at_100_names(project):
+    (project / "src" / "many.py").write_text("".join(f"def f{i}():\n    pass\n\n" for i in range(250)))
+    first = run(project, "src/many.py", "--list")
+    assert len(first.stdout.splitlines()) <= 101 and "--list --from 101" in first.stdout
+    second = run(project, "src/many.py", "--list", "--from", "101")
+    assert second.stdout.splitlines()[0].endswith("f100")
+
+
+def test_typescript_calls_are_not_methods_and_arrow_properties_are(project):
+    (project / "src" / "w.ts").write_text(TS2)
+    names = run(project, "src/w.ts", "--list").stdout
+    assert "Widget.super" not in names and "Widget.doThing" not in names
+    assert "Widget.constructor" in names and "Widget.handle" in names and "Widget.load" in names
+    h = run(project, "src/w.ts", "Widget.handle")
+    assert "return e" in h.stdout and "load" not in h.stdout
+    assert "return fetch(path)" in run(project, "src/w.ts", "Widget.load").stdout
+
+
+def test_a_regex_literal_does_not_swallow_the_next_function(project):
+    (project / "src" / "w.ts").write_text(TS2)
+    r = run(project, "src/w.ts", "before")
+    assert "replace" in r.stdout and "function after" not in r.stdout
+
+
+def test_rust_lifetimes_and_chars(project):
+    (project / "src" / "lib.rs").write_text(RS)
+    r = run(project, "src/lib.rs", "first")
+    assert r.stdout.splitlines()[0].startswith("src/lib.rs:1-4 ")
+    assert "fn second" not in r.stdout

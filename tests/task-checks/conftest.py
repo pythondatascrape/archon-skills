@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 
 SKILL = Path(__file__).resolve().parents[2] / "task-checks"
+GUARD = Path.home() / "dev" / "archon-workflows" / "coding-loop" / "hooks" / "bash_guard.py"
+SUITE_LIST = {"commands": [], "suite_commands": ["uv run pytest -q"], "suite_patterns": ["(^|\\s)pytest(\\s|$)"]}
 
 
 def git(root: Path, *args: str) -> None:
@@ -25,6 +27,7 @@ def project(tmp_path, monkeypatch):
     (root / "tests").mkdir()
     git(root, "init", "-q")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("BASH_GUARD", str(tmp_path / "no-guard.py"))  # this script's own rules only, unless a test sets it
     return root
 
 

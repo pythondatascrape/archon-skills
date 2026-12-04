@@ -3,53 +3,79 @@
 
     task_checks.py --task <task or sub-phase id> [--plan FILE] [--tail N] [--timeout S] [--force]
 
-Each command is split at `&&` and `;`. A part that would run the whole test suite is SKIPPED with the
-reason, and the rest of its chain still runs:
-  - a part the coding loop lists in .coding-loop/slow-commands.json ("commands", "suite_commands",
-    "suite_patterns"): the controller runs it once per tree;
-  - a test runner that names no test file: `pytest` with no path or node id, `npm test`, `npm run test`,
-    `yarn test`, `pnpm test`, `npx vitest`/`npx jest` with no path, `go test ./...`.
-A chain stops at its first failing part, as `&&` does. Output is capped at MAX_LINES: PASS shows the last
-PASS_LINES lines, FAIL the last --tail lines.
+Each command runs whole, in one shell, from the repository root, so `cd`, loops and quoting behave as
+written. Before it runs, a command is judged the way the coding loop's bash_guard judges a coder's
+command, and by this script's own rules; a refused command does not run:
+  - bash_guard (found at $BASH_GUARD, or $ARCHON_HOME/workflows/tasks/coding-loop/hooks/bash_guard.py):
+    git mutations, the loop's slow and whole-suite commands (.coding-loop/slow-commands.json), waiting on
+    sleeps, and the project's own `bash_guard` rules;
+  - always: a test run that names no test file or names a directory, a glob, a variable or more than
+    MAX_FILES files (`pytest`, `npm test`, `npx vitest run`, `npx jest`, `go test ./...`), also inside
+    `bash -c`, `sh -c`, `timeout`, `nice`, `nohup`, `env`, a subshell, `uv run`, `uvx`; and a git
+    mutation or a sleep over MAX_SLEEP seconds when bash_guard is not installed.
+When only some `&&` parts of a command are refused, those parts are SKIPPED and the others run as one
+chain. A chain stops at its first failing part. A command that runs past --timeout is killed with its
+whole process group and reported with the output it had printed.
 
-When the working tree (HEAD, tracked changes and untracked files) is the same as at the last run of a
-command, its stored result is shown as UNCHANGED instead of running it again; --force runs it anyway.
+Output is capped at MAX_LINES: PASS shows the last PASS_LINES lines, FAIL the last --tail lines.
+When nothing in the repository has changed since the same command last ran (HEAD and every file's path,
+size and modification time, except .git, .coding-loop and dependency folders, whose lock markers count),
+its stored result is shown as UNCHANGED instead; a timed-out run is never stored, and --force runs anyway.
 Results are kept in $XDG_CACHE_HOME/archon-skills/task-checks.json (default ~/.cache).
+--plan must be a JSON file inside the repository.
 
-Exit 0: every part that ran passed. 1: a part failed or timed out. 2: the task or its plan was not found.
-Stdlib only, Python 3.9.
+Exit 0: every command that ran passed. 1: one failed or timed out. 2: the task, its commands or the plan
+were not found. Stdlib only, Python 3.9.
 """
 from __future__ import annotations
 
-import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 MAX_LINES = 110
 PASS_LINES = 3
-KEEP = 300  # stored results
-SLOW_LIST = Path(".coding-loop") / "slow-commands.json"
+KEEP = 300
+MAX_FILES = 5
+MAX_SLEEP = 30
+WALK_LIMIT = 200_000
 PLAN_GLOBS = ("docs/subtask/*/*.json", "docs/fixes/*/subtask/*.json")
+SKIP_DIRS = {".git", ".coding-loop", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
+             ".mypy_cache", ".ruff_cache", ".tox", ".next", ".turbo"}
+DEP_MARKERS = ("node_modules/.package-lock.json", "node_modules/.modules.yaml", "node_modules/.yarn-state.yml",
+               ".venv/pyvenv.cfg", "venv/pyvenv.cfg")
 ENV_WORD = re.compile(r"^\w+=")
+PREFIXES = {"nohup", "time", "exec", "command", "caffeinate", "stdbuf", "!"}
+VALUE_FLAGS = {"nice": {"-n"}, "timeout": {"-s", "-k", "--signal", "--kill-after"}, "env": {"-u", "-C"}}
 RUNNERS = {"uv", "poetry", "pdm", "hatch", "pipenv", "rye"}
 RUNNER_VALUES = {"--with", "--python", "-p", "--extra", "--group", "--project", "--directory", "--env-file",
-                 "--with-requirements", "--with-editable", "--index", "--package"}
-PYTEST_VALUES = {"-k", "-m", "-p", "-c", "-o", "-W", "-n", "-r", "--deselect", "--ignore", "--ignore-glob",
-                 "--rootdir", "--basetemp", "--maxfail", "--tb", "--durations", "--junitxml", "--log-level"}
+                 "--with-requirements", "--with-editable", "--index", "--package", "--from", "-e", "--env"}
 # The test runner's name is never written as one quoted word: the coding loop's bash_guard refuses a Python
 # script whose text holds a quoted "py"+"test" without a quoted test file name, and coders run this script.
 PYTEST_NAMES = ("py" "test", "py" ".test")
-TEST_PATH = re.compile(r"(\.py|\.[cm]?[jt]sx?|_test\.go)(::\S*)?$|::|/")
+PYTEST_VALUES = {"-k", "-m", "-p", "-c", "-o", "-W", "-n", "-r", "--deselect", "--ignore", "--ignore-glob",
+                 "--rootdir", "--basetemp", "--maxfail", "--tb", "--durations", "--junitxml", "--log-level",
+                 "--confcutdir", "--dist"}
+JS_VALUES = {"--reporter", "--config", "-c", "--project", "--root", "--dir", "-t", "--testNamePattern",
+             "--environment", "--pool", "--outputFile"}
+NOT_LITERAL = re.compile(r"[*?\[\]{}$`]")
+TEST_FILE = re.compile(r"(\.py|\.[cm]?[jt]sx?)(::.*)?$|::")
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+PY = re.compile(r"^python(\d(\.\d+)?)?$")
+GIT_WRITES = {"commit", "push", "reset", "checkout", "switch", "merge", "rebase", "cherry-pick", "revert", "stash",
+              "tag", "branch", "am", "apply", "clean", "restore", "rm", "mv", "pull", "fetch", "worktree", "init"}
 
 
-def fail(msg: str) -> int:
+def say(msg: str) -> int:
     print(msg)
     return 2
 
@@ -61,15 +87,15 @@ def tasks_in(path: Path) -> list[tuple[dict, str]]:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
-    sub = str(doc.get("subphase_id", "")) if isinstance(doc, dict) else ""
-    tasks = doc.get("tasks", []) if isinstance(doc, dict) else []
-    return [(t, sub) for t in tasks if isinstance(t, dict)]
+    if not isinstance(doc, dict):
+        return []
+    sub = str(doc.get("subphase_id", ""))
+    return [(t, sub) for t in doc.get("tasks") or [] if isinstance(t, dict)]
 
 
-def find_task(root: Path, tid: str, plan: str | None) -> tuple[dict | None, list[str]]:
-    files = [root / plan] if plan else [p for g in PLAN_GLOBS for p in sorted(root.glob(g))]
+def find_task(tid: str, plans: list[Path]) -> tuple[dict | None, list[str]]:
     seen = []
-    for f in files:
+    for f in plans:
         for task, sub in tasks_in(f):
             seen.append(str(task.get("task_id")))
             if str(task.get("task_id")) == tid or sub == tid:
@@ -78,132 +104,259 @@ def find_task(root: Path, tid: str, plan: str | None) -> tuple[dict | None, list
 
 
 def commands_of(task: dict) -> list[str]:
+    raw = task.get("commands") or []
+    raw = [raw] if isinstance(raw, (str, dict)) else raw
     out = []
-    for c in task.get("commands") or []:
+    for c in raw if isinstance(raw, list) else []:
         cmd = c.get("command") if isinstance(c, dict) else c
         if isinstance(cmd, str) and cmd.strip():
             out.append(cmd.strip())
     return out
 
 
-# ---- judging a part ------------------------------------------------------------------------------
+# ---- judging a command ---------------------------------------------------------------------------
 
-def parts(command: str) -> list[str]:
-    """Top-level `&&` / `;` parts of a command (quotes respected)."""
-    out, cur, quote, i = [], "", None, 0
+def load_guard():
+    """The coding loop's bash_guard module, or None when it is not installed."""
+    home = Path(os.environ.get("ARCHON_HOME") or Path.home() / ".archon")
+    path = Path(os.environ.get("BASH_GUARD") or home / "workflows" / "tasks" / "coding-loop" / "hooks" / "bash_guard.py")
+    if not path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("archon_bash_guard", path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.dont_write_bytecode = True
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:  # a broken guard must not stop the checks; this script's own rules still apply
+        return None
+
+
+def guard_reason(guard, command: str, root: Path) -> str | None:
+    """bash_guard's verdict on a coder running `command` in root, whether or not a coder is running now."""
+    if guard is None:
+        return None
+    checks = (("git_mutation", (command,)), ("slow_command", (command, root)), ("whole_suite", (command, root, root)),
+              ("sleep_wait", (command,)))
+    for name, args in checks:
+        fn = getattr(guard, name, None)
+        try:
+            found = fn(*args) if fn else None
+        except Exception:
+            found = None
+        if found:
+            return f"bash_guard: {found}"
+    try:
+        for r in guard.project_rules(root):
+            if re.search(r["deny"], command) and not (r.get("unless") and re.search(r["unless"], command)):
+                return f"bash_guard: {r.get('reason') or 'refused by a project rule'}"
+    except Exception:
+        pass
+    return None
+
+
+def segments(command: str) -> list[list[str]]:
+    """The words of each simple command of a `;`, `&&`, `||` or `|` chain, subshells opened."""
+    lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
+    lex.whitespace_split = True
+    out: list[list[str]] = [[]]
+    try:
+        for w in lex:
+            if w and set(w) <= set(";&|()"):
+                out.append([])
+            else:
+                out[-1].append(w)
+    except ValueError:
+        return [command.split()]
+    return [ws for ws in out if ws]
+
+
+def unwrap(words: list[str]) -> list[str]:
+    while words:
+        w = Path(words[0]).name
+        if ENV_WORD.match(words[0]) or w in PREFIXES or (w == "env" and len(words) > 1 and ENV_WORD.match(words[1])):
+            words = words[1:]
+        elif w in VALUE_FLAGS:
+            words = words[1:]
+            while words and (words[0].startswith("-") or ENV_WORD.match(words[0])):
+                words = words[2:] if words[0] in VALUE_FLAGS[w] else words[1:]
+            if w == "timeout" and words:
+                words = words[1:]
+        elif w in RUNNERS and len(words) > 1 and words[1] in ("run", "exec"):
+            words = words[2:]
+            while words and words[0].startswith("-"):
+                words = words[2:] if words[0] in RUNNER_VALUES else words[1:]
+        elif w == "uvx" or (w == "pipx" and words[1:2] == ["run"]):
+            words = words[1:] if w == "uvx" else words[2:]
+            while words and words[0].startswith("-"):
+                words = words[2:] if words[0] in RUNNER_VALUES else words[1:]
+        else:
+            break
+    return words
+
+
+def named_files(args: list[str], values: set[str], root: Path) -> set[str] | None:
+    """The literal test files args name, or None when they name a directory, a glob or a variable."""
+    files, skip = set(), False
+    for a in args:
+        if skip:
+            skip = False
+            continue
+        if a in values:
+            skip = True
+            continue
+        if a.startswith("-"):
+            continue
+        path = a.split("::")[0]
+        if NOT_LITERAL.search(path) or path.endswith("/") or (root / path).is_dir():
+            return None
+        if TEST_FILE.search(a) or "/" in path or path.endswith("_test.go"):
+            files.add(path)
+    return files
+
+
+def whole_run(words: list[str], root: Path) -> str | None:
+    words = unwrap(words)
+    if not words:
+        return None
+    w0 = Path(words[0]).name
+    if w0 in SHELLS and len(words) > 2 and words[1] == "-c":
+        return own_reason(words[2], root, True)
+    args, values = None, set()
+    if w0 in PYTEST_NAMES:
+        args, values = words[1:], PYTEST_VALUES
+    elif PY.match(w0) and words[1:3] == ["-m", PYTEST_NAMES[0]]:
+        args, values = words[3:], PYTEST_VALUES
+    elif w0 in ("npm", "yarn", "pnpm", "bun"):
+        rest = words[1:]
+        if rest[:1] == ["run"]:
+            rest = rest[1:]
+        if rest and (rest[0] in ("test", "t") or rest[0].startswith("test:")):
+            args, values = (rest[2:] if rest[1:2] == ["--"] else rest[1:]), JS_VALUES
+    elif w0 in ("npx", "pnpx", "bunx") and len(words) > 1 and words[1] in ("vitest", "jest"):
+        rest = [a for a in words[2:] if a != "run"]
+        if any(a in ("--version", "-v", "--help", "-h") for a in rest):
+            return None
+        args, values = rest, JS_VALUES
+    elif w0 in ("vitest", "jest"):
+        args, values = [a for a in words[1:] if a != "run"], JS_VALUES
+    elif w0 == "go" and words[1:2] == ["test"]:
+        if any(a == "-run" or a.startswith("-run=") for a in words[2:]):
+            return None
+        return " ".join(words) if len(words) == 2 or any(a.endswith("...") for a in words[2:]) else None
+    if args is None:
+        return None
+    files = named_files(args, values, root)
+    return " ".join(words) if not files or len(files) > MAX_FILES else None
+
+
+def listed_slow(command: str, root: Path) -> str | None:
+    """The coding loop's own list (.coding-loop/slow-commands.json), read here too in case bash_guard is absent."""
+    try:
+        listed = json.loads((root / ".coding-loop" / "slow-commands.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(listed, dict):
+        return None
+    runs = {" ".join(unwrap(ws)) for ws in segments(command)} | {" ".join(ws) for ws in segments(command)}
+    for key in ("commands", "suite_commands"):
+        for c in listed.get(key) or []:
+            if isinstance(c, str) and " ".join(c.split()) in runs:
+                return f"`{c}` is marked slow by the coding loop: the controller runs it once per tree"
+    for rx in listed.get("suite_patterns") or []:
+        try:
+            if isinstance(rx, str) and any(re.search(rx, r) for r in runs):
+                return "it matches the project's whole-suite pattern: the controller runs it once per tree"
+        except re.error:
+            continue
+    return None
+
+
+def own_reason(command: str, root: Path, guard_present: bool) -> str | None:
+    slow = listed_slow(command, root)
+    if slow:
+        return slow
+    for words in segments(command):
+        hit = whole_run(words, root)
+        if hit:
+            return (f"`{hit}` runs the whole test suite (no test file, a directory, a glob or more than {MAX_FILES} "
+                    "files): name a test file or test id; the controller runs the suite")
+        if not guard_present:
+            ws = unwrap(words)
+            sub = next((a for a in ws[1:] if not a.startswith("-")), "") if ws[:1] == ["git"] else ""
+            if sub in GIT_WRITES:
+                return "git mutations are the controller's; use read-only git commands"
+            if ws[:1] == ["sleep"] and len(ws) > 1 and re.fullmatch(r"\d+(\.\d+)?", ws[1]) and float(ws[1]) > MAX_SLEEP:
+                return f"a sleep over {MAX_SLEEP}s waits on something; run the check in the foreground"
+    return None
+
+
+def reason(guard, command: str, root: Path) -> str | None:
+    return guard_reason(guard, command, root) or own_reason(command, root, guard is not None)
+
+
+def and_parts(command: str) -> list[str] | None:
+    """The top-level `&&` parts of a command, or None when it has none or cannot be split safely."""
+    out, cur, quote, depth, i = [], "", None, 0, 0
     while i < len(command):
         ch = command[i]
+        if ch == "\\" and i + 1 < len(command) and quote != "'":
+            cur += command[i:i + 2]
+            i += 2
+            continue
         if quote:
             cur += ch
             if ch == quote:
                 quote = None
         elif ch in "'\"":
             quote, cur = ch, cur + ch
-        elif command.startswith("&&", i) or ch == ";":
+        elif ch in "({":
+            depth, cur = depth + 1, cur + ch
+        elif ch in ")}":
+            depth, cur = depth - 1, cur + ch
+        elif depth == 0 and command.startswith("&&", i):
             out.append(cur.strip())
-            cur = ""
-            i += 2 if ch == "&" else 1
+            cur, i = "", i + 2
             continue
         else:
             cur += ch
         i += 1
     out.append(cur.strip())
-    return [p for p in out if p]
+    if quote or depth or len(out) < 2 or not all(out):
+        return None
+    return out
 
 
-def words_of(part: str) -> list[str]:
-    try:
-        words = shlex.split(part)
-    except ValueError:
-        return part.split()
-    while words and (ENV_WORD.match(words[0]) or words[0] in ("env", "time", "nohup", "command", "exec")):
-        words = words[1:]
-    if words and words[0] in RUNNERS and len(words) > 1 and words[1] in ("run", "exec"):
-        i = 2
-        while i < len(words) and words[i].startswith("-"):
-            i += 2 if words[i] in RUNNER_VALUES else 1
-        words = words[i:]
-    return words
+# ---- what changed --------------------------------------------------------------------------------
 
-
-def args_name_tests(args: list[str], values: set[str]) -> bool:
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a in values:
-            i += 2
-            continue
-        if not a.startswith("-") and TEST_PATH.search(a):
-            return True
-        i += 1
-    return False
-
-
-def unnamed_test_run(words: list[str]) -> bool:
-    if not words:
-        return False
-    w0 = Path(words[0]).name
-    if w0 in PYTEST_NAMES:
-        return not args_name_tests(words[1:], PYTEST_VALUES)
-    if re.fullmatch(r"python(\d(\.\d+)?)?", w0) and words[1:3] == ["-m", PYTEST_NAMES[0]]:
-        return not args_name_tests(words[3:], PYTEST_VALUES)
-    if w0 in ("npm", "yarn", "pnpm", "bun"):
-        rest = words[1:]
-        if rest[:1] == ["run"]:
-            rest = rest[1:]
-        return bool(rest) and rest[0] in ("test", "t") and not args_name_tests(rest[1:], set())
-    if w0 in ("npx", "pnpx", "bunx") and len(words) > 1 and words[1] in ("vitest", "jest"):
-        rest = [a for a in words[2:] if a not in ("run",)]
-        if any(a in ("--version", "-v", "--help", "-h") for a in rest):
-            return False
-        return not args_name_tests(rest, {"--reporter", "--config", "-c", "--project"})
-    if w0 == "go" and words[1:2] == ["test"]:
-        named = any(a == "-run" or a.startswith("-run=") for a in words[2:])
-        return not named and any(a.endswith("...") for a in words[2:])
-    return False
-
-
-def slow_reason(part: str, root: Path) -> str | None:
-    try:
-        listed = json.loads((root / SLOW_LIST).read_text())
-    except (OSError, ValueError):
-        listed = {}
-    norm = " ".join(words_of(part)) if part else ""
-    plain = " ".join(part.split())
-    for key in ("commands", "suite_commands"):
-        for s in listed.get(key, []) if isinstance(listed, dict) else []:
-            if isinstance(s, str) and " ".join(s.split()) in (plain, norm):
-                return "the coding loop marks it slow: the controller runs it once per tree and reports the result"
-    for rx in listed.get("suite_patterns", []) if isinstance(listed, dict) else []:
-        try:
-            if isinstance(rx, str) and (re.search(rx, plain) or re.search(rx, norm)):
-                return "it matches the project's whole-suite pattern: the controller runs it once per tree"
-        except re.error:
-            continue
-    if unnamed_test_run(words_of(part)):
-        return "it runs the whole test suite: name a test file or test id instead (the controller runs the suite)"
-    return None
-
-
-# ---- tree fingerprint and stored results ---------------------------------------------------------
-
-def git(root: Path, *args: str) -> bytes:
-    r = subprocess.run(["git", *args], cwd=root, capture_output=True)
-    return r.stdout if r.returncode == 0 else b""
+def git_head(root: Path) -> str:
+    r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
 
 
 def tree_key(root: Path) -> str:
-    h = hashlib.sha256()
-    h.update(git(root, "rev-parse", "HEAD"))
-    h.update(git(root, "diff", "HEAD", "--binary"))
-    for name in sorted(git(root, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0")):
-        if not name:
-            continue
-        h.update(name)
+    """HEAD plus every file's path, size and modification time (ignored files too), without .git,
+    .coding-loop and dependency folders, whose lock markers stand in for them."""
+    h = hashlib.sha256(git_head(root).encode())
+    n = 0
+    for d, dirs, files in os.walk(root):
+        dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS)
+        for name in sorted(files):
+            p = os.path.join(d, name)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            h.update(f"{os.path.relpath(p, root)}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+            n += 1
+            if n > WALK_LIMIT:
+                return f"too-many-files-{time.time()}"  # never matches: always run
+    for m in DEP_MARKERS:
         try:
-            h.update(hashlib.sha256((root / name.decode()).read_bytes()).digest())
+            st = os.stat(root / m)
+            h.update(f"{m}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
         except OSError:
-            h.update(b"?")
+            pass
     return h.hexdigest()
 
 
@@ -220,30 +373,50 @@ def load_cache() -> dict:
         return {}
 
 
-def save_cache(data: dict) -> None:
-    items = sorted(data.items(), key=lambda kv: kv[1].get("at", 0))[-KEEP:]
+def save_cache(new: dict) -> None:
+    """Merge this run's results into the file (another coder may have written it meanwhile)."""
+    data = load_cache()
+    data.update(new)
+    items = sorted(data.items(), key=lambda kv: kv[1].get("at", 0) if isinstance(kv[1], dict) else 0)[-KEEP:]
     f = cache_file()
     try:
         f.parent.mkdir(parents=True, exist_ok=True)
-        tmp = f.with_suffix(".tmp")
-        tmp.write_text(json.dumps(dict(items)))
-        tmp.replace(f)
+        fd, tmp = tempfile.mkstemp(dir=str(f.parent), prefix=".task-checks.")
+        with os.fdopen(fd, "w") as h:
+            h.write(json.dumps(dict(items)))
+        os.replace(tmp, f)
     except OSError:
         pass
 
 
 # ---- running ---------------------------------------------------------------------------------------
 
-def run_part(part: str, root: Path, timeout: int) -> tuple[int, str, float]:
+def run(command: str, root: Path, timeout: int) -> tuple[int, str, float, bool]:
+    """(exit code, output, seconds, timed out). A timed-out command's whole process group is killed."""
     start = time.time()
-    try:
-        r = subprocess.run(["bash", "-c", part], cwd=root, capture_output=True, text=True, timeout=timeout,
-                           errors="replace")
-        return r.returncode, (r.stdout + r.stderr), time.time() - start
-    except subprocess.TimeoutExpired as e:
-        out = (e.stdout or b"") + (e.stderr or b"")
-        out = out.decode(errors="replace") if isinstance(out, bytes) else out
-        return 124, out + f"\n(timed out after {timeout}s)", time.time() - start
+    with tempfile.TemporaryFile() as out:
+        p = subprocess.Popen(["bash", "-c", command], cwd=root, stdout=out, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        timed_out = False
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(p.pid, sig)
+                except OSError:
+                    break
+                try:
+                    p.wait(timeout=5)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        out.seek(0)
+        text = out.read().decode(errors="replace")
+    if timed_out:
+        text += f"\n(timed out after {timeout}s; the command and its child processes were stopped)"
+    return (124 if timed_out else p.returncode), text, time.time() - start, timed_out
 
 
 def tail(text: str, n: int) -> list[str]:
@@ -256,62 +429,75 @@ def fit(blocks: list[list[str]], cap: int) -> list[str]:
     blocks = [list(b) for b in blocks]
     while sum(len(b) for b in blocks) > cap:
         longest = max(blocks, key=len)
-        if len(longest) <= 2:
+        if len(longest) <= 1:
             break
         del longest[1]
-    lines = [ln for b in blocks for ln in b]
-    return lines[:cap]
+    return [ln for b in blocks for ln in b][:cap]
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    import argparse
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--task", required=True, help="task id (15.3) or sub-phase id (15.03)")
-    ap.add_argument("--plan", help="plan JSON holding the task (default: docs/subtask/*/*.json)")
+    ap.add_argument("--plan", help="a plan JSON inside the repository (default: docs/subtask/*/*.json)")
     ap.add_argument("--repo", default=".")
-    ap.add_argument("--tail", type=int, default=30, help="lines shown from a failing part (default 30)")
-    ap.add_argument("--timeout", type=int, default=900, help="seconds per part (default 900)")
-    ap.add_argument("--force", action="store_true", help="run even when the tree is unchanged")
+    ap.add_argument("--tail", type=int, default=30, help="lines shown from a failing command (default 30)")
+    ap.add_argument("--timeout", type=int, default=900, help="seconds per command (default 900)")
+    ap.add_argument("--force", action="store_true", help="run even when nothing changed")
     a = ap.parse_args(argv)
     root = Path(a.repo).resolve()
-    top = git(root, "rev-parse", "--show-toplevel").decode().strip()
-    root = Path(top) if top else root
-    task, seen = find_task(root, a.task, a.plan)
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, capture_output=True, text=True)
+    root = Path(top.stdout.strip()).resolve() if top.returncode == 0 and top.stdout.strip() else root
+    if a.plan:
+        plan = (root / a.plan).resolve()
+        if root not in plan.parents or not plan.is_file():
+            return say(f"--plan must be a JSON file inside {root}: {a.plan}")
+        plans = [plan]
+    else:
+        plans = [p for g in PLAN_GLOBS for p in sorted(root.glob(g))]
+    task, seen = find_task(a.task, plans)
     if task is None:
-        return fail(f"task {a.task} not found; tasks in the plans: {', '.join(seen[:40]) or 'none'}")
+        return say(f"task {a.task} not found; tasks in the plans: {', '.join(seen[:40]) or 'none'}")
     commands = commands_of(task)
     if not commands:
-        return fail(f"task {a.task} lists no commands")
+        return say(f"task {a.task} lists no commands")
+    guard = load_guard()
     key = tree_key(root)
     cache = load_cache()
-    blocks: list[list[str]] = []  # [status line, shown lines...] per part
+    new: dict = {}
+    blocks: list[list[str]] = []
     failed = False
     for cmd in commands:
-        for part in parts(cmd):
-            why = slow_reason(part, root)
-            if why:
-                blocks.append([f"SKIPPED: {part}  ({why})"])
+        why = reason(guard, cmd, root)
+        torun = cmd
+        if why:
+            parts = and_parts(cmd) or [cmd]
+            kept = [p for p in parts if not reason(guard, p, root)] if len(parts) > 1 else []
+            torun = " && ".join(kept)
+            if kept and reason(guard, torun, root):
+                kept, torun = [], ""
+            for p in (parts if not kept else [p for p in parts if p not in kept]):
+                blocks.append([f"SKIPPED: {p}  ({reason(guard, p, root) or why})"])
+            if not torun:
                 continue
-            ck = hashlib.sha256(f"{root}\0{part}\0{key}".encode()).hexdigest()
-            hit = cache.get(ck)
-            if hit and not a.force:
-                code, out, secs = hit["exit"], hit["out"], hit["secs"]
-                label = f"UNCHANGED (exit {code}, last run {secs:.1f}s; tree unchanged, --force reruns)"
-            else:
-                code, out, secs = run_part(part, root, a.timeout)
-                cache[ck] = {"exit": code, "out": "\n".join(tail(out, 200)), "secs": secs, "at": time.time()}
-                label = None
+        ck = hashlib.sha256(f"{root}\0{torun}\0{key}".encode()).hexdigest()
+        hit = None if a.force else cache.get(ck)
+        if isinstance(hit, dict):
+            code, out, secs = hit.get("exit", 1), hit.get("out", ""), float(hit.get("secs", 0.0))
             ok = code == 0
-            status = "PASS" if ok else ("FAIL (timed out" if code == 124 and "timed out" in out else f"FAIL (exit {code}")
-            if not ok:
-                status += f", {secs:.1f}s)"
-            else:
-                status += f" ({secs:.1f}s)"
-            head = [f"{label or status}: {part}"] + (["  (stored result: FAIL)"] if label and not ok else [])
-            blocks.append(head + ["  " + ln for ln in tail(out, PASS_LINES if ok else a.tail)])
-            if not ok:
-                failed = True
-                break  # the rest of this chain does not run, as with &&
-    save_cache(cache)
+            head = [f"UNCHANGED ({'PASS' if ok else f'FAIL, exit {code}'}, {secs:.1f}s; nothing changed since it ran; "
+                    f"--force reruns): {torun}"]
+        else:
+            code, out, secs, timed_out = run(torun, root, a.timeout)
+            ok = code == 0 and not timed_out
+            if not timed_out:
+                new[ck] = {"exit": code, "out": "\n".join(tail(out, 200)), "secs": secs, "at": time.time()}
+            state = "PASS (" if ok else ("FAIL (timed out, " if timed_out else f"FAIL (exit {code}, ")
+            head = [f"{state}{secs:.1f}s): {torun}"]
+        blocks.append(head + ["  " + ln for ln in tail(out, PASS_LINES if ok else a.tail)])
+        failed = failed or not ok
+    if new:
+        save_cache(new)
     print("\n".join(fit(blocks, MAX_LINES - 1) + [f"task {a.task}: {'FAILED' if failed else 'passed'}"]))
     return 1 if failed else 0
 

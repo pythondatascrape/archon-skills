@@ -12,7 +12,7 @@
                     the tasks that list it as a requirement, and other lines that mention it
 
 Plans are read from docs/subtask/*/*.json, docs/fixes/*/subtask/*.json and docs/tasks/*.json; documents
-from docs/**/*.md. --full prints whole lists and long text. Output is capped at MAX_LINES.
+from docs/**/*.md. --full prints whole lists and long lines; output is still capped at MAX_LINES lines.
 Exit 0: found. 1: not found. Stdlib only, Python 3.9.
 """
 from __future__ import annotations
@@ -48,7 +48,9 @@ class Out:
             self.lines.append(ln if self.full or len(ln) <= SHORT else ln[:SHORT - 1] + "…")
 
     def items(self, label: str, values, fmt: Callable[[Any], str] = str) -> None:
-        values = list(values or [])
+        if isinstance(values, (str, dict)):
+            values = [values]
+        values = list(values) if isinstance(values, (list, tuple)) else ([] if values is None else [values])
         if not values:
             return
         shown = values if self.full else values[:LIST_SHORT]
@@ -111,10 +113,11 @@ def show_task(out: Out, root: Path, f: Path, task: dict) -> None:
     if meta:
         out.add("  " + ", ".join(meta))
     for key, label in (("depends_on", "depends on"), ("requirements", "requirements")):
-        if task.get(key):
-            out.add(f"{label}: {', '.join(map(str, task[key]))}")
+        v = task.get(key)
+        if v:
+            out.add(f"{label}: {', '.join(map(str, v)) if isinstance(v, list) else v}")
     out.items("files", task.get("files"))
-    if task.get("frozen"):
+    if isinstance(task.get("frozen"), list) and task["frozen"]:
         out.add(f"frozen files: {len(task['frozen'])}")
     out.items("tests", task.get("tests"), test_name)
     out.items("commands", task.get("commands"), command_of)
@@ -140,7 +143,7 @@ def by_task(out: Out, root: Path, ident: str) -> bool:
 def by_rule(out: Out, root: Path, ident: str) -> bool:
     for globs in (SUBPLANS, TASKPLANS):
         for f, _, task, _ in plan_tasks(root, globs):
-            for r in task.get("rules") or []:
+            for r in task.get("rules") if isinstance(task.get("rules"), list) else []:
                 if isinstance(r, dict) and str(r.get("id", "")).lower() == ident.lower():
                     out.add(f"Rule {r['id']} of task {task.get('task_id')} ({task.get('task_name', '')})  [{rel(root, f)}]")
                     for k in ("subject", "property", "value", "source", "quote"):
@@ -158,9 +161,12 @@ def by_clarification(out: Out, root: Path, ident: str) -> bool:
     for g in TASKPLANS:
         for f in sorted(root.glob(g)):
             doc = load(f)
-            for c in (doc.get("clarifications") or []) if isinstance(doc, dict) else []:
+            clars = doc.get("clarifications") if isinstance(doc, dict) else None
+            for c in clars if isinstance(clars, list) else []:
+                if not isinstance(c, dict):
+                    continue
                 cid = str(c.get("clarification_id") or c.get("id") or "")
-                if isinstance(c, dict) and cid.lower() == ident.lower():
+                if cid.lower() == ident.lower():
                     out.add(f"{cid}  [{rel(root, f)}]")
                     out.add(f"Question: {c.get('question', '')}")
                     out.add(f"Answer: {c.get('answer', '')}")
@@ -185,9 +191,12 @@ def md_section(out: Out, root: Path, ident: str) -> bool:
             m = None if fence else HEADING.match(line)
             if not (m and word.search(m.group(2))):
                 continue
-            level, end = len(m.group(1)), len(lines)
+            level, end, inner = len(m.group(1)), len(lines), False
             for j in range(i + 1, len(lines)):
-                h = HEADING.match(lines[j])
+                if lines[j].lstrip().startswith(("```", "~~~")):
+                    inner = not inner
+                    continue
+                h = None if inner else HEADING.match(lines[j])
                 if h and len(h.group(1)) <= level:
                     end = j
                     break
@@ -213,7 +222,9 @@ def mentions(out: Out, root: Path, ident: str) -> bool:
 def requirement_tasks(out: Out, root: Path, ident: str) -> bool:
     tasks = []
     for _, _, task, _ in plan_tasks(root, SUBPLANS) or plan_tasks(root, TASKPLANS):
-        if any(str(r).lower() == ident.lower() for r in task.get("requirements") or []):
+        reqs = task.get("requirements")
+        reqs = reqs if isinstance(reqs, list) else [reqs]
+        if any(str(r).lower() == ident.lower() for r in reqs if r is not None):
             tasks.append(f"{task.get('task_id')}: {task.get('task_name', '')}")
     out.items("tasks with this requirement", tasks)
     return bool(tasks)

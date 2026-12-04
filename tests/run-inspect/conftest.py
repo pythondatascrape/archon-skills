@@ -16,10 +16,14 @@ STATE = {
     "phase": "07", "state": "AWAITING_CLARIFICATION", "branch": "phase/07", "current_task": "07.3", "attempt": 2,
     "cursor": 2, "pending": None, "strikes": 1, "stopped": None,
     "done": {"07.1": {"gate": "GREEN"}, "07.2": {"gate": "GREEN"}},
-    "clarification": {"task": "07.3", "questions": ["Which folder holds the new migration?"]},
-    "failures": [{"task": "07.3", "reason": f"gate RED: test_x failed ({i})"} for i in range(6)],
+    "clarification": {"kind": "coder", "questions": ["Which folder holds the new migration? " + "Context. " * 50
+                                                     + "Then reroute to the task owning those files."]},
+    "failures": [{"reasons": [f"opus: gate RED: test_x failed ({i})"],
+                  "evidence": [{"command": "npm run e2e", "exit": 1, "tail": "x" * 3000}]} for i in range(6)],
     "history": [{"from": f"S{i}", "to": f"S{i + 1}", "reason": f"step {i}"} for i in range(9)],
-    "findings": [{"id": "ADV-001", "severity": "P1", "status": "OPEN"}, {"id": "ADV-002", "severity": "P2", "status": "RESOLVED"}],
+    "findings": [{"id": "ADV-001", "review": "adversarial", "severity": "P1", "status": "OPEN", "file": "src/a.ts", "line": 7,
+                  "finding": "The lock is released before the write finishes."},
+                 {"id": "ADV-002", "severity": "P2", "status": "RESOLVED", "finding": "Old."}],
     "suite_runs": {"count": 2, "log": [{"label": "start-checks", "command": "uv run pytest -q", "exit": 0}]},
     "pr": {"number": 12, "url": "https://example.invalid/pr/12"},
     "big_blob": {"k": "v" * 50000},
@@ -44,7 +48,16 @@ def home(tmp_path):
         d = runs / rid
         (d / "interview").mkdir(parents=True)
         (d / "report.md").write_text("# Report\n" + "".join(f"line {n}\n" for n in range(200)))
-        (d / "interview" / "state.json").write_text(json.dumps({"pending": {"id": "Q-07-003", "question": "Pick a name?"}}))
+        (d / "interview" / "state.json").write_text(json.dumps({
+            "state": "QUESTION",
+            "question": {"question_id": "CLAR-07-003", "unresolved": "The name is open.", "why_it_matters": "Files use it.",
+                         "decision_required": "Pick a name?", "options": ["alpha", "beta"]},
+            "additional_questions": [{"question_id": "CLAR-07-004"}]}))
+        typed = d / ".archon" / "typed-artifacts"
+        typed.mkdir(parents=True)
+        for n in range(60):
+            (typed / f"{n:03d}.json").write_text("{}")
+        (d / "tests-check.json").write_text("{}")
         os.utime(d, (past + i * 60, past + i * 60))
     repo = tmp_path / "proj"
     repo.mkdir()

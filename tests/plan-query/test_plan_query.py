@@ -59,4 +59,26 @@ def test_output_is_capped(project):
     big = {"subphase_id": "15.09", "tasks": [{"task_id": "15.9", "task_name": "Big", "rules": [
         {"id": f"15.9-R{i}", "value": "v" * 50} for i in range(500)]}]}
     (project / "docs" / "subtask" / "phase-15" / "15.09.json").write_text(json.dumps(big))
-    assert len(run(project, "15.9").stdout.splitlines()) <= 125
+    assert len(run(project, "15.9").stdout.splitlines()) <= 110
+
+
+# ---- review round 1 (PR #14) -----------------------------------------------------------------------
+
+def test_a_hash_line_in_a_code_fence_does_not_end_the_section(project):
+    (project / "docs" / "runbook.md").write_text(
+        "# Runbook\n\n## Connect your own workflow\n\nStep one.\n\n```sh\n#!/bin/sh\n# comment\necho hi\n```\n\nStep two.\n")
+    r = run(project, "Connect your own workflow")
+    assert "Step two." in r.stdout and "echo hi" in r.stdout
+
+
+def test_odd_shapes_do_not_crash_or_print_letters(project):
+    import json
+    (project / "docs" / "tasks" / "phase-16.json").write_text(json.dumps(
+        {"clarifications": ["a plain string", {"clarification_id": "CLAR-16-001", "question": "Q?", "answer": "A."}]}))
+    assert "Q?" in run(project, "CLAR-16-001").stdout
+    odd = {"subphase_id": "16.01", "tasks": [{"task_id": "16.1", "task_name": "Odd", "files": "src/one.py",
+                                              "commands": "make check", "requirements": "CW-1", "rules": "none"}]}
+    (project / "docs" / "subtask" / "phase-15" / "16.01.json").write_text(json.dumps(odd))
+    r = run(project, "16.1")
+    assert r.returncode == 0 and "src/one.py" in r.stdout and "make check" in r.stdout
+    assert "\n  s\n" not in r.stdout

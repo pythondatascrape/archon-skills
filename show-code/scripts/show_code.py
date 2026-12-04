@@ -2,14 +2,15 @@
 """Print one definition or document section by name, with line numbers, instead of reading by line range.
 
     show_code.py <file> <name> [--max N] [--from LINE]   one function, class, method, constant or section
-    show_code.py <file> --list                          every name in the file with its lines
+    show_code.py <file> --list [--from N]               every name in the file with its lines, 100 at a time
     show_code.py --find <name> [--repo .]               where <name> is defined in the repository
 
 Names: `func`, `Class`, `Class.method` (Python by its syntax tree; TypeScript/JavaScript, Go and others by
 their definition lines and matched braces), a module constant (`LIMIT`), or a Markdown heading by its text
 or id (`Objective`, `C-02`, `15.3`): the section runs to the next heading of the same or a higher level.
 Several matches: all are listed and the first is shown. Not found: exit 1 with close names.
-Output is capped at --max lines (default 100); the last line then says how to see the rest with --from.
+Output is capped at --max source lines (default and highest 100); the last line then gives the --from that
+continues. --find lists at most 30 places.
 Stdlib only, Python 3.9.
 """
 from __future__ import annotations
@@ -23,6 +24,8 @@ import sys
 from pathlib import Path
 
 DEFAULT_MAX = 100
+HARD_MAX = 100  # source lines per call, whatever --max says: the coding loop refuses reads over 150 lines
+LIST_MAX = 100   # names per --list call; --from pages on
 FIND_MAX = 30
 MD = {".md", ".markdown"}
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
@@ -42,6 +45,10 @@ DEF_LINES = [
     (re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(?P<name>\w+)"), "function"),
     (re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\s+(?P<name>\w+)"), "type"),
 ]
+CLASS_ARROW = re.compile(
+    r"^\s+(?:(?:public|private|protected|static|readonly|override)\s+)*(?P<name>[A-Za-z_$][\w$]*)\s*[?!]?\s*"
+    r"(?::[^=]+)?=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=]+)?=>")
+JS_SUFFIXES = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
 METHOD_LINE = re.compile(
     r"^\s+(?:(?:public|private|protected|static|async|readonly|override|get|set)\s+)*(?P<name>[A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^;]*$")
 
@@ -83,9 +90,16 @@ def python_defs(text: str) -> list[Def]:
 
 # ---- brace languages --------------------------------------------------------------------------------
 
+CHAR_LIT = re.compile(r"'(?:\\.[^']*|[^\\'])'")
+REGEX_BEFORE = set("(,=:[!&|?{};+-*%<>~^") | {""}
+
+
 def strip_strings(line: str, state: dict) -> str:
-    """The line with strings and comments blanked out; state carries block comments and template strings."""
+    """The line with strings, comments and (JavaScript) regular expressions blanked out. state carries block
+    comments, template strings and the language: in Rust and Go a single quote starts a character only when
+    one character follows (`'a'`, `'\\n'`), so `'a` lifetimes are code."""
     out, i, n = [], 0, len(line)
+    lang = state.get("lang", "")
     while i < n:
         if state.get("block"):
             j = line.find("*/", i)
@@ -105,8 +119,16 @@ def strip_strings(line: str, state: dict) -> str:
         if line.startswith("/*", i):
             state["block"], i = True, i + 2
             continue
-        if ch == "`":
+        if ch == "`" and lang == "js":
             state["tmpl"], i = True, i + 1
+            continue
+        if ch == "'" and lang in ("rs", "go"):
+            m = CHAR_LIT.match(line, i)
+            if m:
+                i = m.end()
+            else:
+                out.append(ch)
+                i += 1
             continue
         if ch in "'\"":
             j = i + 1
@@ -114,14 +136,31 @@ def strip_strings(line: str, state: dict) -> str:
                 j += 2 if line[j] == "\\" else 1
             i = j + 1
             continue
+        if ch == "/" and lang == "js" and "".join(out).rstrip()[-1:] in REGEX_BEFORE:
+            j, klass = i + 1, False
+            while j < n and (klass or line[j] != "/"):
+                if line[j] == "\\":
+                    j += 1
+                elif line[j] == "[":
+                    klass = True
+                elif line[j] == "]":
+                    klass = False
+                j += 1
+            if j < n:
+                i = j + 1
+                continue
         out.append(ch)
         i += 1
     return "".join(out)
 
 
-def block_end(lines: list[str], start: int) -> int:
+def lang_of(path: Path) -> str:
+    return {".rs": "rs", ".go": "go"}.get(path.suffix, "js" if path.suffix in JS_SUFFIXES else "")
+
+
+def block_end(lines: list[str], start: int, lang: str = "") -> int:
     """Last line (0-based) of the definition starting at `start`: its braces balanced, else a `;` or a blank line."""
-    depth, opened, state = 0, False, {}
+    depth, opened, state = 0, False, {"lang": lang}
     for i in range(start, len(lines)):
         code = strip_strings(lines[i], state)
         for ch in code:
@@ -137,7 +176,20 @@ def block_end(lines: list[str], start: int) -> int:
     return len(lines) - 1
 
 
-def brace_defs(text: str) -> list[Def]:
+def opens_block(lines: list[str], i: int, lang: str) -> bool:
+    """A method's line opens its body: it ends with `{` (after its parameters and return type), or the next
+    non-blank line starts with `{`. A call such as `super(name)` or `doThing(x)` does not."""
+    code = strip_strings(lines[i], {"lang": lang}).rstrip()
+    if code.endswith("{"):
+        return True
+    for j in range(i + 1, min(i + 4, len(lines))):
+        nxt = lines[j].strip()
+        if nxt:
+            return nxt.startswith("{") or (code.endswith(",") or code.endswith("(")) and "{" in nxt
+    return False
+
+
+def brace_defs(text: str, lang: str = "") -> list[Def]:
     lines = text.splitlines()
     out: list[Def] = []
     classes: list[tuple[str, int, int]] = []
@@ -149,16 +201,24 @@ def brace_defs(text: str) -> list[Def]:
             name = m.group("name")
             if kind == "method" and "recv" in rx.groupindex:
                 name = f"{m.group('recv')}.{name}"
-            end = block_end(lines, i)
+            end = block_end(lines, i, lang)
             out.append(Def(name, kind, i + 1, end + 1))
             if kind == "class":
                 classes.append((m.group("name"), i, end))
             break
     for cname, cs, ce in classes:
-        for i in range(cs + 1, ce):
-            m = METHOD_LINE.match(lines[i])
-            if m and m.group("name") not in NOT_METHODS:
-                out.append(Def(f"{cname}.{m.group('name')}", "method", i + 1, block_end(lines, i) + 1))
+        depth_state, depth = {"lang": lang}, 0
+        for i in range(cs, ce):
+            code = strip_strings(lines[i], depth_state)
+            member = depth == 1  # directly inside the class body
+            depth += code.count("{") - code.count("}")
+            if not member or i == cs:
+                continue
+            arrow = CLASS_ARROW.match(lines[i])
+            m = arrow or METHOD_LINE.match(lines[i])
+            if not m or m.group("name") in NOT_METHODS or (not arrow and not opens_block(lines, i, lang)):
+                continue
+            out.append(Def(f"{cname}.{m.group('name')}", "method", i + 1, block_end(lines, i, lang) + 1))
     return out
 
 
@@ -206,7 +266,7 @@ def defs_of(path: Path) -> list[Def]:
             return python_defs(text)
         except SyntaxError:
             pass
-    return brace_defs(text)
+    return brace_defs(text, lang_of(path))
 
 
 def matches(defs: list[Def], name: str, markdown: bool) -> list[Def]:
@@ -267,7 +327,7 @@ def main(argv=None) -> int:
     ap.add_argument("--list", action="store_true", help="list every name in the file")
     ap.add_argument("--find", metavar="NAME", help="where NAME is defined in the repository")
     ap.add_argument("--repo", default=".")
-    ap.add_argument("--max", type=int, default=DEFAULT_MAX, help=f"lines to print (default {DEFAULT_MAX})")
+    ap.add_argument("--max", type=int, default=DEFAULT_MAX, help=f"lines to print (at most {HARD_MAX})")
     ap.add_argument("--from", dest="frm", type=int, help="start printing at this line")
     a = ap.parse_args(argv)
     if a.find:
@@ -284,10 +344,13 @@ def main(argv=None) -> int:
         print(f"{a.file}: cannot read ({exc})")
         return 2
     if a.list:
-        for d in defs[:400]:
+        first = max(1, a.frm or 1)
+        page = defs[first - 1:first - 1 + LIST_MAX]
+        for d in page:
             print(f"{d.start}-{d.end} {d.kind} {d.name}")
-        if len(defs) > 400:
-            print(f"... and {len(defs) - 400} more")
+        rest = len(defs) - (first - 1 + len(page))
+        if rest > 0:
+            print(f"... {rest} more names; rerun with --list --from {first + len(page)}")
         return 0
     found = matches(defs, a.name, path.suffix in MD)
     if not found:
@@ -298,7 +361,7 @@ def main(argv=None) -> int:
     out = []
     if len(found) > 1:
         out.append(f"{len(found)} matches: " + ", ".join(f"{d.name} ({d.start}-{d.end})" for d in found[:10]))
-    out += show(path, a.file, found[0], max(1, a.max), a.frm)
+    out += show(path, a.file, found[0], min(max(1, a.max), HARD_MAX), a.frm)
     print("\n".join(out))
     return 0
 

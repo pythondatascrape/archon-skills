@@ -7,7 +7,7 @@ def test_runs_the_tasks_commands_and_reports_pass(project):
     plan(project, [{"command": "echo one && echo two"}, "echo three"])
     r = run(project, "--task", "07.2")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.count("PASS") == 3  # each part of a chain is reported
+    assert r.stdout.count("PASS") == 2  # one result per command; a chain runs in one shell
     assert "two" in r.stdout and "three" in r.stdout
 
 
@@ -21,9 +21,9 @@ def test_a_failure_prints_its_tail_and_exits_1(project):
 
 
 def test_a_chain_stops_at_its_first_failure(project):
-    plan(project, [{"command": "false && echo never"}])
+    plan(project, [{"command": "false && touch ran.flag"}])
     r = run(project, "--task", "07.2")
-    assert r.returncode == 1 and "never" not in r.stdout
+    assert r.returncode == 1 and not (project / "ran.flag").exists()
 
 
 def test_the_subphase_id_finds_the_task_too(project):
@@ -115,3 +115,111 @@ def test_the_script_text_passes_the_coding_loops_guard():
     runs_pytest = re.compile(r"""pytest\.main\s*\(|['"]pytest['"]|['"]py\.test['"]""")
     names_file = re.compile(r"""['"][\w./-]+\.py(::[\w\[\].-]+)?['"]""")
     assert not (runs_pytest.search(text) and not names_file.search(text))
+
+
+# ---- review round 1 (PR #14): guard parity, cache, shell, timeouts ---------------------------------
+
+import os
+import subprocess
+import time
+
+import pytest
+
+from conftest import GUARD, SUITE_LIST
+
+WHOLE = ["uv run pytest -q tests/", "uv run pytest -q tests", "bash -c 'uv run pytest -q'", 'sh -c "pytest"',
+         "uv run pytest -q tests/test_p12_*.py", "timeout 600 uv run pytest -q", "nice -n 5 pytest",
+         "(uv run pytest -q)", "uvx pytest", "env CI=1 pytest -q",
+         "uv run pytest -q " + " ".join(f"tests/test_{c}.py" for c in "abcdefg")]
+
+
+@pytest.mark.parametrize("cmd", WHOLE)
+def test_whole_suite_forms_never_run(project, cmd):
+    (project / "tests" / "test_a.py").write_text("def test_a():\n    pass\n")
+    plan(project, [cmd + " ; touch ran.flag"])
+    r = run(project, "--task", "07.2")
+    assert not (project / "ran.flag").exists() and "SKIPPED" in r.stdout, r.stdout
+
+
+@pytest.mark.skipif(not GUARD.is_file(), reason="archon-workflows checkout not present")
+@pytest.mark.parametrize("cmd", WHOLE + ["git commit -qm sneaky --allow-empty", "sleep 40", "npm run typecheck"])
+def test_whatever_bash_guard_refuses_is_not_run(project, cmd):
+    """Parity with the loop's own hook: a command bash_guard refuses for a coder is never run here."""
+    (project / ".coding-loop").mkdir(exist_ok=True)
+    (project / ".coding-loop" / "slow-commands.json").write_text(json.dumps(
+        {**SUITE_LIST, "commands": ["npm run typecheck"]}))
+    plan(project, [cmd])
+    before = subprocess.run(["git", "rev-list", "--count", "HEAD"], cwd=project, capture_output=True, text=True).stdout
+    r = run(project, "--task", "07.2", "--timeout", "5", env={"BASH_GUARD": str(GUARD)})
+    after = subprocess.run(["git", "rev-list", "--count", "HEAD"], cwd=project, capture_output=True, text=True).stdout
+    assert "SKIPPED" in r.stdout and "bash_guard" in r.stdout or "whole test suite" in r.stdout, r.stdout
+    assert before == after
+
+
+def test_plan_outside_the_repository_is_refused(project, tmp_path):
+    outside = tmp_path / "p.json"
+    outside.write_text(json.dumps({"tasks": [{"task_id": "x", "commands": ["touch ran.flag"]}]}))
+    r = run(project, "--task", "x", "--plan", str(outside))
+    assert r.returncode == 2 and not (project / "ran.flag").exists()
+
+
+def test_without_the_guard_git_mutations_and_long_sleeps_are_refused(project):
+    plan(project, ["git commit -qm sneaky --allow-empty", "sleep 40"])
+    r = run(project, "--task", "07.2", "--timeout", "3")
+    assert r.stdout.count("SKIPPED") == 2
+
+
+def test_a_command_runs_in_one_shell(project):
+    (project / "sub").mkdir()
+    plan(project, ['cd sub && pwd', 'for i in 1 2; do echo n$i; done', 'echo "a \\" && b" && echo c\\&\\&d'])
+    r = run(project, "--task", "07.2")
+    assert r.returncode == 0, r.stdout
+    assert "/sub" in r.stdout and "n2" in r.stdout and 'a " && b' not in r.stdout.split("PASS")[0]
+    assert "c&&d" in r.stdout
+
+
+def test_a_stored_timeout_is_never_reused(project):
+    plan(project, ["sleep 2"])
+    assert run(project, "--task", "07.2", "--timeout", "1").returncode == 1
+    r = run(project, "--task", "07.2", "--timeout", "30")
+    assert r.returncode == 0 and "UNCHANGED" not in r.stdout
+
+
+def test_a_change_to_an_ignored_file_reruns(project):
+    (project / ".gitignore").write_text("config.local\n")
+    (project / "config.local").write_text("bad\n")
+    plan(project, ["grep -q good config.local"])
+    assert run(project, "--task", "07.2").returncode == 1
+    time.sleep(0.01)
+    (project / "config.local").write_text("good\n")
+    r = run(project, "--task", "07.2")
+    assert r.returncode == 0 and "UNCHANGED" not in r.stdout
+
+
+def test_outside_git_an_edit_still_reruns(tmp_path, monkeypatch):
+    root = tmp_path / "plain"
+    (root / "docs" / "subtask" / "phase-01").mkdir(parents=True)
+    (root / "docs" / "subtask" / "phase-01" / "01.01.json").write_text(json.dumps(
+        {"subphase_id": "01.01", "tasks": [{"task_id": "1.1", "commands": ["cat f.txt"]}]}))
+    (root / "f.txt").write_text("one\n")
+    env = {"XDG_CACHE_HOME": str(tmp_path / "c"), "BASH_GUARD": str(tmp_path / "none")}
+    assert "one" in run(root, "--task", "1.1", env=env).stdout
+    time.sleep(0.01)
+    (root / "f.txt").write_text("two\n")
+    r = run(root, "--task", "1.1", env=env)
+    assert "two" in r.stdout and "UNCHANGED" not in r.stdout
+
+
+def test_a_timeout_stops_child_processes_and_keeps_output(project):
+    marker = f"sleep 13.{os.getpid() % 1000}"
+    plan(project, [f"echo started-here; {marker} | cat"])
+    r = run(project, "--task", "07.2", "--timeout", "1")
+    assert "started-here" in r.stdout and "timed out" in r.stdout
+    time.sleep(0.5)
+    left = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.strip()
+    assert left == ""
+
+
+def test_output_is_at_most_110_lines(project):
+    plan(project, ["sh -c 'for i in $(seq 1 400); do echo x$i; done; exit 1'" for _ in range(8)])
+    assert len(run(project, "--task", "07.2", "--tail", "100").stdout.splitlines()) <= 110

@@ -14,5 +14,5 @@ description: Look up one item of a phase plan by its id and print it briefly —
 | anything else | the Markdown section whose heading names it, the tasks that list it as a requirement, and the doc lines that mention it |
 
 - **Sources:** `docs/subtask/*/*.json`, `docs/fixes/*/subtask/*.json`, `docs/tasks/*.json` and `docs/**/*.md`.
-- **Short form:** lists show the first 20 items and long lines are cut. `--full` shows everything. Output stays under 110 lines.
+- **Short form:** lists show the first 20 items and long lines are cut. `--full` shows whole lists and lines. Output never goes over 110 lines, even with `--full`.
 - **Exit codes:** 0 when found, 1 when not found.

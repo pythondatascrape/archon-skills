@@ -10,8 +10,9 @@ decides between several). Without --run it prints:
     an open clarification's questions, the last 3 failures, the last 5 transitions, findings by status
     and severity, full-suite runs, approval and pull request (other workflows: their short fields);
   - the 5 newest run folders under artifacts/runs.
-With --run: that run folder's files with sizes, the pending question of interview/state.json, and the
-first lines of report.md.
+With --run: that run folder's own files with sizes (Archon's .archon/ bookkeeping counted, not listed),
+the interview's state and the question it waits on (interview/state.json "question", "additional_questions"),
+and the first lines of report.md.
 It never writes. Output is capped at MAX_LINES. Exit 0: found. 2: no workspace or state for the project.
 Stdlib only, Python 3.9.
 """
@@ -30,6 +31,8 @@ MAX_LINES = 110
 SHORT = 200
 REPORT_LINES = 40
 RECENT_RUNS = 5
+QUESTION_CHARS = 1500  # a question is shown whole up to this many characters
+CLOSED = {"RESOLVED", "CLOSED", "DISMISSED", "WAIVED", "FIXED"}
 
 
 def home() -> Path:
@@ -78,8 +81,21 @@ def age(path: Path) -> str:
     return f"{int(s // 60)} min ago" if s < 5400 else (f"{s / 3600:.1f} h ago" if s < 172800 else f"{s / 86400:.0f} days ago")
 
 
+def as_list(v) -> list:
+    return v if isinstance(v, list) else ([] if v is None else [v])
+
+
+def failure_text(f) -> str:
+    """A failure as one line: its `reasons` (or `reason`), then each evidence command and its exit."""
+    if not isinstance(f, dict):
+        return clip(f)
+    why = "; ".join(map(str, as_list(f.get("reasons") or f.get("reason"))))
+    ev = [f"`{e.get('command')}` exit {e.get('exit')}" for e in as_list(f.get("evidence")) if isinstance(e, dict) and e.get("command")]
+    return clip((f"[{f['task']}] " if f.get("task") else "") + (why or clip(f, 120)) + (f" ({', '.join(ev)})" if ev else ""), 300)
+
+
 def summarise_loop(s: dict, out: list[str]) -> None:
-    done = s.get("done") or {}
+    done = s.get("done") if isinstance(s.get("done"), dict) else {}
     head = f"phase {s.get('phase')} - {s.get('state')}"
     if s.get("current_task"):
         head += f" - task {s['current_task']}, attempt {s.get('attempt')}"
@@ -89,33 +105,37 @@ def summarise_loop(s: dict, out: list[str]) -> None:
                + (f"; pending AI step: {s['pending']}" if s.get("pending") else ""))
     cl = s.get("clarification")
     if cl:
+        kind = f" ({cl.get('kind')})" if isinstance(cl, dict) and cl.get("kind") else ""
+        task = f" for {cl.get('task')}" if isinstance(cl, dict) and cl.get("task") else ""
+        out.append(f"open clarification{kind}{task}:")
         qs = cl.get("questions") if isinstance(cl, dict) else None
-        out.append(f"open clarification{' for ' + str(cl.get('task')) if isinstance(cl, dict) and cl.get('task') else ''}:")
-        for q in (qs if isinstance(qs, list) else [cl])[:5]:
-            out.append("  - " + clip(q, 400))
-    fails = s.get("failures") or []
+        for q in (as_list(qs) or [cl])[:5]:
+            out.append("  - " + clip(q, QUESTION_CHARS))
+    fails = as_list(s.get("failures"))
     if fails:
         out.append(f"failures ({len(fails)}), last 3:")
-        out += ["  - " + clip(f.get("reason", f) if isinstance(f, dict) else f) for f in fails[-3:]]
-    hist = s.get("history") or []
+        out += ["  - " + failure_text(f) for f in fails[-3:]]
+    hist = [h for h in as_list(s.get("history")) if isinstance(h, dict)]
     if hist:
         out.append("last transitions:")
         for h in hist[-5:]:
-            if isinstance(h, dict):
-                out.append(f"  {h.get('from')} -> {h.get('to')}: {clip(h.get('reason', ''), 150)}")
-    finds = [f for f in s.get("findings") or [] if isinstance(f, dict)]
+            out.append(f"  {h.get('from')} -> {h.get('to')}: {clip(h.get('reason', ''), 150)}")
+    finds = [f for f in as_list(s.get("findings")) if isinstance(f, dict)]
     if finds:
-        open_ = [f for f in finds if f.get("status") not in ("RESOLVED", "CLOSED", "DISMISSED", "WAIVED")]
-        sev: dict[str, int] = {}
+        open_ = [f for f in finds if f.get("status") not in CLOSED]
+        sev: dict = {}
         for f in open_:
             sev[str(f.get("severity"))] = sev.get(str(f.get("severity")), 0) + 1
         out.append(f"findings: {len(finds)}, {len(open_)} open" + (f" ({', '.join(f'{k} {v}' for k, v in sorted(sev.items()))})" if sev else ""))
         for f in open_[:5]:
-            out.append(f"  {f.get('id')} {f.get('severity')} {clip(f.get('title') or f.get('summary') or f.get('file') or '', 140)}")
+            text = f.get("finding") or f.get("title") or f.get("summary") or ""
+            where = f" {f['file']}" + (f":{f['line']}" if f.get("line") else "") if f.get("file") else ""
+            out.append(f"  {f.get('id')} {f.get('severity')} {f.get('status')}{where}: {clip(text, 220)}")
     sr = s.get("suite_runs")
     if isinstance(sr, dict) and sr.get("count"):
-        last = (sr.get("log") or [{}])[-1]
-        out.append(f"full-suite runs: {sr['count']}; last: {last.get('label', '')} `{last.get('command', '')}` exit {last.get('exit')}")
+        log = [x for x in as_list(sr.get("log")) if isinstance(x, dict)]
+        last = log[-1] if log else {}
+        out.append(f"full-suite runs: {sr['count']}" + (f"; last: {last.get('label', '')} `{last.get('command', '')}` exit {last.get('exit')}" if last else ""))
     if s.get("approval"):
         a = s["approval"]
         out.append(f"approval: {a.get('decision') if isinstance(a, dict) else clip(a)}")
@@ -134,20 +154,39 @@ def summarise_other(s: dict, out: list[str]) -> None:
             out.append(f"{k}: {len(v)} keys")
 
 
+def show_question(q, out: list[str], label: str) -> None:
+    if not isinstance(q, dict):
+        out.append(f"{label}: {clip(q, QUESTION_CHARS)}")
+        return
+    out.append(f"{label} {q.get('question_id') or q.get('id') or ''}:".replace(" :", ":"))
+    for key in ("decision_required", "question", "unresolved", "why_it_matters"):
+        if q.get(key):
+            out.append(f"  {key.replace('_', ' ')}: {clip(q[key], QUESTION_CHARS)}")
+    opts = as_list(q.get("options"))
+    if opts:
+        out.append("  options: " + " | ".join(clip(o, 160) for o in opts[:8]))
+
+
 def show_run(run_dir: Path, out: list[str]) -> None:
     out.append(f"run {run_dir.name} ({age(run_dir)}): {run_dir}")
     files = sorted(p for p in run_dir.rglob("*") if p.is_file())
-    for p in files[:40]:
+    internal = [p for p in files if p.relative_to(run_dir).parts[0] == ".archon"]
+    own = [p for p in files if p not in internal]
+    for p in own[:40]:
         out.append(f"  {p.relative_to(run_dir)}  {p.stat().st_size} bytes")
-    if len(files) > 40:
-        out.append(f"  ... and {len(files) - 40} more files")
+    if len(own) > 40:
+        out.append(f"  ... and {len(own) - 40} more files")
+    if internal:
+        out.append(f"  (+ {len(internal)} Archon bookkeeping files under .archon/)")
     iv = load(run_dir / "interview" / "state.json")
     if isinstance(iv, dict):
-        pend = iv.get("pending") or iv.get("current")
-        if pend:
-            q = pend.get("question") if isinstance(pend, dict) else pend
-            qid = pend.get("id", "") if isinstance(pend, dict) else ""
-            out.append(f"pending question {qid}: {clip(q, 600)}")
+        out.append(f"interview: {iv.get('state')}")
+        if iv.get("question"):
+            show_question(iv["question"], out, "waiting on question")
+        extra = as_list(iv.get("additional_questions"))
+        if extra:
+            out.append(f"  and {len(extra)} more question(s): "
+                       + ", ".join(str(q.get("question_id", "?")) if isinstance(q, dict) else "?" for q in extra[:10]))
     rep = run_dir / "report.md"
     if rep.is_file():
         lines = rep.read_text(encoding="utf-8", errors="replace").splitlines()

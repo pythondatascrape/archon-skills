@@ -1,16 +1,21 @@
 ---
 name: task-checks
-description: Run only the current task's own checks (the commands in its sub-phase plan) and get a short pass/fail result, instead of running test suites, type checks or linters by hand. Use whenever a coding-loop task needs its checks run, after each edit, and before saying a task is done. It never runs the whole test suite and does not run a check again while the files are unchanged.
+description: Run only the current task's own checks (the commands in its sub-phase plan) and get a short pass/fail result, instead of running test suites, type checks or linters by hand. Use whenever a coding-loop task needs its checks run, after each edit, and before saying a task is done. It never runs what the coding loop's guard refuses (whole test suites, git changes, long waits), and it does not run a check again while nothing has changed.
 ---
 
 `python3 ${CLAUDE_SKILL_DIR}/scripts/task_checks.py --task <task id> [--tail 30] [--timeout 900] [--force]`
 
-- **Task id:** the task (`15.3`) or its sub-phase (`15.03`). The commands come from `docs/subtask/*/*.json`, or from `--plan <file>`.
-- **Result per command part:**
+- **Task id:** the task (`15.3`) or its sub-phase (`15.03`). The commands come from `docs/subtask/*/*.json`, or from `--plan <file inside the repository>`.
+- **How it runs:** each command runs whole in one shell from the repository root, so `cd`, loops and quoting work as written. An `&&` chain stops at its first failure.
+- **Result per command:**
   - `PASS` shows the last 3 lines;
-  - `FAIL` shows the last `--tail` lines, and the rest of that `&&` chain does not run;
-  - `SKIPPED` names why.
-  The last line says whether the task passed. Exit 0 means passed, 1 failed, 2 means the task or its commands were not found.
-- **SKIPPED: whole-suite parts.** A part listed in `.coding-loop/slow-commands.json` is not run, and neither is a test run that names no test file (`pytest`, `npm test`, `npx vitest run`, `go test ./...`). The coding loop's controller runs those once per tree. To check one test, run it by file or test id, for example `uv run pytest -q tests/test_x.py::test_y`.
-- **UNCHANGED:** the stored result of the same command on the same files. Edit something, or pass `--force`, to run it again. Don't rerun to "make sure": an unchanged tree gives the same result.
-- **Output** stays under 110 lines, so it can't flood your context.
+  - `FAIL` shows the last `--tail` lines;
+  - a timeout stops the command and all its child processes, and shows what they had printed.
+  The last line says whether the task passed. Exit 0 means passed, 1 failed, 2 means the task, its commands or the plan were not found.
+- **SKIPPED:** a command, or one `&&` part of it, that is refused is not run. The reason is shown. Refused means:
+  - anything the coding loop's `bash_guard` refuses for a coder: git changes, the loop's slow and whole-suite commands, long sleeps, project rules;
+  - a test run that names no test file, or names a directory, a glob, a variable or more than 5 files. This holds behind `bash -c`, `timeout`, `nice`, `env`, `uv run`, `uvx` and subshells.
+
+  To check one test, name it, for example `uv run pytest -q tests/test_x.py::test_y`. The controller runs the whole suite once per tree.
+- **UNCHANGED:** the stored result of the same command when no file in the repository has changed since it ran (ignored files included). Edit something, or pass `--force`, to run it again. A timed-out run is never reused. Don't rerun to "make sure".
+- **Output** stays at 110 lines or fewer.
