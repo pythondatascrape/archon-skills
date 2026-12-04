@@ -223,3 +223,46 @@ def test_a_timeout_stops_child_processes_and_keeps_output(project):
 def test_output_is_at_most_110_lines(project):
     plan(project, ["sh -c 'for i in $(seq 1 400); do echo x$i; done; exit 1'" for _ in range(8)])
     assert len(run(project, "--task", "07.2", "--tail", "100").stdout.splitlines()) <= 110
+
+
+# ---- review round 2 (PR #14) -----------------------------------------------------------------------
+
+def test_nothing_ran_is_not_a_pass(project):
+    plan(project, ["uv run pytest -q", "npm test"])
+    r = run(project, "--task", "07.2")
+    assert r.returncode == 3 and "NOTHING RAN" in r.stdout and "passed" not in r.stdout.splitlines()[-1]
+
+
+def test_a_pass_says_how_many_ran(project):
+    plan(project, ["uv run pytest -q", "echo ok"])
+    r = run(project, "--task", "07.2")
+    assert r.returncode == 0 and "1 of 2 ran" in r.stdout
+
+
+@pytest.mark.skipif(not GUARD.is_file(), reason="archon-workflows checkout not present")
+def test_a_write_the_guard_refuses_is_not_run(project):
+    (project / "src").mkdir()
+    (project / "src" / "frozen.py").write_text("x = 1\n")
+    (project / ".coding-loop").mkdir()
+    (project / ".coding-loop" / "coder-scopes.json").write_text(json.dumps({"scopes": [
+        {"dir": str(project), "files": ["tests/*"], "frozen": ["src/frozen.py"], "strict": True}]}))
+    (project / ".coding-loop" / "coder-active").write_text(str(time.time()))  # a coder is running
+    plan(project, ["echo 'x = 2' > src/frozen.py"])
+    r = run(project, "--task", "07.2", env={"BASH_GUARD": str(GUARD)})
+    assert (project / "src" / "frozen.py").read_text() == "x = 1\n", r.stdout
+    assert "SKIPPED" in r.stdout
+
+
+def test_an_install_into_a_dependency_folder_reruns(project):
+    site = project / ".venv" / "lib" / "python3.13" / "site-packages"
+    site.mkdir(parents=True)
+    (project / "packages" / "web" / "node_modules").mkdir(parents=True)
+    plan(project, ["ls .venv/lib/python3.13/site-packages packages/web/node_modules"])
+    run(project, "--task", "07.2")
+    assert "UNCHANGED" in run(project, "--task", "07.2").stdout
+    time.sleep(0.01)
+    (site / "newpkg").mkdir()
+    assert "UNCHANGED" not in run(project, "--task", "07.2").stdout
+    time.sleep(0.01)
+    (project / "packages" / "web" / "node_modules" / "dep").mkdir()
+    assert "UNCHANGED" not in run(project, "--task", "07.2").stdout

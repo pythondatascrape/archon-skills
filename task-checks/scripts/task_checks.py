@@ -8,7 +8,8 @@ written. Before it runs, a command is judged the way the coding loop's bash_guar
 command, and by this script's own rules; a refused command does not run:
   - bash_guard (found at $BASH_GUARD, or $ARCHON_HOME/workflows/tasks/coding-loop/hooks/bash_guard.py):
     git mutations, the loop's slow and whole-suite commands (.coding-loop/slow-commands.json), waiting on
-    sleeps, and the project's own `bash_guard` rules;
+    sleeps, shell writes outside a coder's permitted files (.coding-loop/coder-scopes.json), and the
+    project's own `bash_guard` rules;
   - always: a test run that names no test file or names a directory, a glob, a variable or more than
     MAX_FILES files (`pytest`, `npm test`, `npx vitest run`, `npx jest`, `go test ./...`), also inside
     `bash -c`, `sh -c`, `timeout`, `nice`, `nohup`, `env`, a subshell, `uv run`, `uvx`; and a git
@@ -19,13 +20,15 @@ whole process group and reported with the output it had printed.
 
 Output is capped at MAX_LINES: PASS shows the last PASS_LINES lines, FAIL the last --tail lines.
 When nothing in the repository has changed since the same command last ran (HEAD and every file's path,
-size and modification time, except .git, .coding-loop and dependency folders, whose lock markers count),
+size and modification time, except .git and .coding-loop; a dependency folder at any depth counts by its
+own, its package markers' and its site-packages' stamps, so an install or removal counts but an in-place
+edit of an installed file does not),
 its stored result is shown as UNCHANGED instead; a timed-out run is never stored, and --force runs anyway.
 Results are kept in $XDG_CACHE_HOME/archon-skills/task-checks.json (default ~/.cache).
 --plan must be a JSON file inside the repository.
 
 Exit 0: every command that ran passed. 1: one failed or timed out. 2: the task, its commands or the plan
-were not found. Stdlib only, Python 3.9.
+were not found. 3: nothing ran (every command was skipped), which is not a pass. Stdlib only, Python 3.9.
 """
 from __future__ import annotations
 
@@ -51,8 +54,6 @@ WALK_LIMIT = 200_000
 PLAN_GLOBS = ("docs/subtask/*/*.json", "docs/fixes/*/subtask/*.json")
 SKIP_DIRS = {".git", ".coding-loop", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
              ".mypy_cache", ".ruff_cache", ".tox", ".next", ".turbo"}
-DEP_MARKERS = ("node_modules/.package-lock.json", "node_modules/.modules.yaml", "node_modules/.yarn-state.yml",
-               ".venv/pyvenv.cfg", "venv/pyvenv.cfg")
 ENV_WORD = re.compile(r"^\w+=")
 PREFIXES = {"nohup", "time", "exec", "command", "caffeinate", "stdbuf", "!"}
 VALUE_FLAGS = {"nice": {"-n"}, "timeout": {"-s", "-k", "--signal", "--kill-after"}, "env": {"-u", "-C"}}
@@ -137,7 +138,7 @@ def guard_reason(guard, command: str, root: Path) -> str | None:
     if guard is None:
         return None
     checks = (("git_mutation", (command,)), ("slow_command", (command, root)), ("whole_suite", (command, root, root)),
-              ("sleep_wait", (command,)))
+              ("sleep_wait", (command,)), ("shell_write_refusal", (command, root)))
     for name, args in checks:
         fn = getattr(guard, name, None)
         try:
@@ -334,12 +335,34 @@ def git_head(root: Path) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+DEP_DIRS = {"node_modules", ".venv", "venv"}
+
+
+def dep_stamps(folder: Path) -> list:
+    """(path, size, mtime) of a dependency folder, its package-manager markers and, for a Python virtual
+    environment, its site-packages folders: an install or removal changes one of them."""
+    paths = [folder] + [folder / m for m in (".package-lock.json", ".modules.yaml", ".yarn-state.yml", "pyvenv.cfg")]
+    paths += sorted(folder.glob("lib/python*/site-packages")) + sorted(folder.glob("Lib/site-packages"))
+    out = []
+    for p in paths:
+        try:
+            st = os.stat(p)
+            out.append((str(p), st.st_size, st.st_mtime_ns))
+        except OSError:
+            continue
+    return out
+
+
 def tree_key(root: Path) -> str:
     """HEAD plus every file's path, size and modification time (ignored files too), without .git,
     .coding-loop and dependency folders, whose lock markers stand in for them."""
     h = hashlib.sha256(git_head(root).encode())
     n = 0
     for d, dirs, files in os.walk(root):
+        for x in sorted(dirs):
+            if x in DEP_DIRS:  # not walked: the folder's and its package folder's stamps stand in for them
+                for stamp in dep_stamps(Path(d) / x):
+                    h.update(f"{os.path.relpath(stamp[0], root)}\0{stamp[1]}\0{stamp[2]}\n".encode())
         dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS)
         for name in sorted(files):
             p = os.path.join(d, name)
@@ -351,12 +374,6 @@ def tree_key(root: Path) -> str:
             n += 1
             if n > WALK_LIMIT:
                 return f"too-many-files-{time.time()}"  # never matches: always run
-    for m in DEP_MARKERS:
-        try:
-            st = os.stat(root / m)
-            h.update(f"{m}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
-        except OSError:
-            pass
     return h.hexdigest()
 
 
@@ -466,7 +483,7 @@ def main(argv=None) -> int:
     cache = load_cache()
     new: dict = {}
     blocks: list[list[str]] = []
-    failed = False
+    failed, ran = False, 0
     for cmd in commands:
         why = reason(guard, cmd, root)
         torun = cmd
@@ -495,11 +512,18 @@ def main(argv=None) -> int:
             state = "PASS (" if ok else ("FAIL (timed out, " if timed_out else f"FAIL (exit {code}, ")
             head = [f"{state}{secs:.1f}s): {torun}"]
         blocks.append(head + ["  " + ln for ln in tail(out, PASS_LINES if ok else a.tail)])
-        failed = failed or not ok
+        failed, ran = failed or not ok, ran + 1
     if new:
         save_cache(new)
-    print("\n".join(fit(blocks, MAX_LINES - 1) + [f"task {a.task}: {'FAILED' if failed else 'passed'}"]))
-    return 1 if failed else 0
+    if failed:
+        last, code = f"task {a.task}: FAILED", 1
+    elif not ran:
+        last, code = (f"task {a.task}: NOTHING RAN - every command was skipped; this is not a pass. Run the tests "
+                      "you changed by file or test id; the controller runs the rest"), 3
+    else:
+        last, code = f"task {a.task}: passed ({ran} of {ran + sum(1 for b in blocks if b[0].startswith('SKIPPED'))} ran)", 0
+    print("\n".join(fit(blocks, MAX_LINES - 1) + [last]))
+    return code
 
 
 if __name__ == "__main__":

@@ -11,11 +11,16 @@ description: Run only the current task's own checks (the commands in its sub-pha
   - `PASS` shows the last 3 lines;
   - `FAIL` shows the last `--tail` lines;
   - a timeout stops the command and all its child processes, and shows what they had printed.
-  The last line says whether the task passed. Exit 0 means passed, 1 failed, 2 means the task, its commands or the plan were not found.
+  The last line says whether the task passed and how many commands ran.
+- **Exit codes:**
+  - 0: passed;
+  - 1: failed;
+  - 2: the task, its commands or the plan were not found;
+  - 3: **nothing ran**, because every command was skipped. That is not a pass: run the tests you changed by file or test id.
 - **SKIPPED:** a command, or one `&&` part of it, that is refused is not run. The reason is shown. Refused means:
-  - anything the coding loop's `bash_guard` refuses for a coder: git changes, the loop's slow and whole-suite commands, long sleeps, project rules;
+  - anything the coding loop's `bash_guard` refuses for a coder: git changes, the loop's slow and whole-suite commands, long sleeps, shell writes outside your permitted files, project rules;
   - a test run that names no test file, or names a directory, a glob, a variable or more than 5 files. This holds behind `bash -c`, `timeout`, `nice`, `env`, `uv run`, `uvx` and subshells.
 
   To check one test, name it, for example `uv run pytest -q tests/test_x.py::test_y`. The controller runs the whole suite once per tree.
-- **UNCHANGED:** the stored result of the same command when no file in the repository has changed since it ran (ignored files included). Edit something, or pass `--force`, to run it again. A timed-out run is never reused. Don't rerun to "make sure".
+- **UNCHANGED:** the stored result of the same command when no file in the repository has changed since it ran. Ignored files count. Dependency folders (`node_modules`, `.venv`) count through installs and removals; an in-place edit inside them does not. Edit something, or pass `--force`, to run it again. A timed-out run is never reused. Don't rerun to "make sure".
 - **Output** stays at 110 lines or fewer.
