@@ -16,8 +16,9 @@ Claude Code skills for running Archon workflows, one folder per skill (each hold
 | `task-checks` | Run only the current task's checks; short result; no whole-suite runs, no repeat on an unchanged tree |
 | `show-code` | Print one function, class or doc section by name, with line numbers |
 | `plan-query` | Look up a task, rule, clarification, decision or contract by id |
+| `phase-creator` | Write a new phase document for a named project and register it so compile-phase-tasks can start on it |
 | `run-inspect` | Summarise a project's workflow state and run folders, read-only |
 
 Install one skill: `cp -R <skill> ~/.claude/skills/`.
 
-Tests (for the nine skills with scripts): `uv run --with pytest pytest -q -p no:cacheprovider tests/<skill>`
+Tests (for the ten skills with scripts): `uv run --with pytest pytest -q -p no:cacheprovider tests/<skill>` (add `--with jsonschema` for `phase-creator`, so its language check is tested too)
